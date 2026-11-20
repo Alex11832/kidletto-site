@@ -14,7 +14,7 @@ export class ApiError extends Error {
 export function createApi(baseUrl) {
   const base = new URL(baseUrl, window.location.href);
 
-  async function request(path, { method = "GET", body, blob } = {}) {
+  async function request(path, { method = "GET", body, blob, keepalive, signal } = {}) {
     let res;
     try {
       res = await fetch(new URL(path, base), {
@@ -25,6 +25,8 @@ export function createApi(baseUrl) {
         cache: "no-store",
         // An expired Access session answers with a redirect to the login page.
         redirect: "manual",
+        ...(keepalive ? { keepalive: true } : {}),
+        ...(signal ? { signal } : {}),
       });
     } catch {
       throw new ApiError("network", "Control server unreachable (network down or Worker unavailable).");
@@ -63,7 +65,15 @@ export function createApi(baseUrl) {
     promotions: () => request("promotions"),
     savePromotions: (enabled, expectedRevision) => request("promotions", { method: "POST", body: { enabled, expectedRevision } }),
     calls: () => request("calls"),
-    call: (id, { select = false } = {}) => request(`${callPath(id)}${select ? "?select=1" : ""}`),
+    call: (id, { select = false, listenOnly = false } = {}) => {
+      const query = new URLSearchParams();
+      if (select) query.set("select", "1");
+      if (listenOnly) query.set("capabilities", "listen");
+      return request(`${callPath(id)}${query.size ? `?${query}` : ""}`);
+    },
+    listenDiagnostics: (id, body) => request(callPath(id, "listen-diagnostics"), {
+      method: "POST", body, keepalive: true, signal: AbortSignal.timeout(5000),
+    }),
     say: (id, text, { endCallAfterSpoken = false, interruptAssistant = false, translate = false, language } = {}) =>
       request(callPath(id, "say"), { method: "POST", body: { text, endCallAfterSpoken, interruptAssistant, translate, language } }),
     instruction: (id, text, { triggerResponse = true, line = false } = {}) =>

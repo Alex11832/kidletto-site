@@ -244,6 +244,7 @@ await check("5. unauthorized requests are rejected and never reach Vapi", async 
       [`calls/${CALL_1}/dtmf`, "POST", { keys: "1" }],
       [`calls/${CALL_1}/instruction`, "POST", { text: "x" }],
       [`calls/${CALL_1}/mode`, "POST", { operator: true, text: "x" }],
+      [`calls/${CALL_1}/listen-diagnostics`, "POST", { sessionId: "60000000-0000-4000-8000-000000000001", events: [{ event: "close", closeCode: 1006 }] }],
       ["push/subscribe", "POST", { subscription: {} }],
       ["push/test", "POST", {}],
     ]) {
@@ -324,6 +325,47 @@ await check("10. multiple active calls are all listed; other assistants' calls a
   const r = await api("calls");
   assert.deepEqual(r.json.calls.map((c) => c.id).sort(), [CALL_1, CALL_2].sort());
   assert.equal(r.json.calls.find((c) => c.id === CALL_2).direction, "outbound");
+});
+
+await check("listen capability is returned before optional DTMF lookups", async () => {
+  const callId = "aaaaaaaa-0000-4000-8000-000000000008";
+  const call = mock.makeCall({ id: callId, assistantId: ASSISTANT_A });
+  // Embedded overrides provide a unique uncached assistant/tool lookup while
+  // the allowed assistant ID still belongs to the panel's configured filter.
+  call.assistant = { model: { toolIds: ["uncached-listen-tool"] } };
+  mock.state.tools.set("uncached-listen-tool", { type: "endCall" });
+  const assistantBefore = mock.state.assistantGetRequests.length;
+  const toolBefore = mock.state.toolGetRequests.length;
+  const fast = await api(`calls/${callId}?capabilities=listen`);
+  assert.equal(fast.status, 200);
+  assert.equal(fast.json.capabilities.listen, true);
+  assert.equal(fast.json.capabilities.dtmf.pending, true);
+  assert.equal(mock.state.assistantGetRequests.length, assistantBefore);
+  assert.equal(mock.state.toolGetRequests.length, toolBefore);
+  const full = await api(`calls/${callId}`);
+  assert.equal(full.status, 200);
+  assert.equal(full.json.capabilities.dtmf.pending, false);
+  assert.equal(full.json.capabilities.dtmf.viaAssistantTool, false);
+  assert.ok(mock.state.assistantGetRequests.length > assistantBefore);
+  assert.ok(mock.state.toolGetRequests.length > toolBefore);
+  mock.state.calls.delete(callId);
+});
+
+await check("listen diagnostics require Access and Origin, work without a live call and keep only technical fields", async () => {
+  const path = `calls/${CALL_1}/listen-diagnostics`;
+  const body = { sessionId: "60000000-0000-4000-8000-000000000001", events: [{ event: "close", closeCode: 1006, closeReason: "network", wasClean: false, transcript: "DIAGNOSTIC-PRIVATE-TRANSCRIPT", url: "wss://DIAGNOSTIC-PRIVATE-URL/listen", reason: "DIAGNOSTIC-PRIVATE-REASON" }] };
+  for (const origin of [null, "https://evil.example"]) assert.equal((await api(path, { method: "POST", origin, body })).status, 403);
+  assert.equal((await api(path, { method: "GET" })).status, 405);
+  assert.equal((await api(path, { method: "POST", body: { ...body, sessionId: "secret" } })).status, 400);
+  const before = mock.state.callGetRequests.length;
+  const response = await api(path, { method: "POST", body });
+  assert.equal(response.status, 200);
+  assert.equal(response.json.accepted, 1);
+  assert.equal(mock.state.callGetRequests.length, before, "disconnect reporting must not depend on another Vapi request");
+  await waitFor(() => main.logs.some(line => line.includes('"evt":"listen_client_diagnostic"')));
+  const logs = main.logs.join("\n");
+  assert.match(logs, /"closeCode":1006/);
+  assert.ok(!logs.includes("DIAGNOSTIC-PRIVATE-"));
 });
 
 await check("11. commands target exactly the requested call; wrong/ended/foreign calls are refused", async () => {

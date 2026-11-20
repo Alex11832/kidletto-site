@@ -392,10 +392,19 @@ await check("LISTEN starts by itself once the page was clicked, shows what arriv
   assert.equal(await text("listenBtn"), "STOP LISTENING");
   await until(`document.getElementById('audioFormatInfo').textContent.includes('16 kHz mono')`, { timeout: 8000, what: "format detection" });
   assert.match(await text("audioFormatInfo"), /\d+ KB received/);
+  await until(`document.getElementById('audioFormatInfo').dataset.backend === 'worklet' && Number(document.getElementById('audioFormatInfo').dataset.playedFrames) > 0`, { what: "AudioWorklet is rendering actual audio frames" });
+  const receivedBeforeDrop = await js(`Number(document.getElementById('audioFormatInfo').dataset.bytesReceived)`);
+  const playedBeforeDrop = await js(`Number(document.getElementById('audioFormatInfo').dataset.playedFrames)`);
+  assert.ok(receivedBeforeDrop > 0);
+  const queueMs = await js(`Number(document.getElementById('audioFormatInfo').dataset.queueMs)`);
+  assert.ok(Number.isFinite(queueMs) && queueMs >= 0 && queueMs <= 2000, `bounded queue: ${queueMs} ms`);
   assert.equal(await text("listenBtn"), "STOP LISTENING");
   mock.dropListen(C1);
   await until(`['reconnecting','connecting'].includes(document.getElementById('audioState').dataset.state)`, { timeout: 4000 });
   await until(`document.getElementById('audioState').dataset.state === 'connected'`, { timeout: 8000, what: "reconnected" });
+  await until(`Number(document.getElementById('audioFormatInfo').dataset.bytesReceived) > ${receivedBeforeDrop} && Number(document.getElementById('audioFormatInfo').dataset.playedFrames) > ${playedBeforeDrop}`, { what: "audio counters continue after reconnect" });
+  assert.match(await text("audioFormatInfo"), /16 kHz mono/);
+  await until(`document.getElementById('listenDiagnosticsSummary').textContent.toLowerCase().includes('close 1006')`, { what: "the actual abnormal-close code remains visible after reconnect" });
   assert.equal(mock.state.listenSockets.get(C1)?.size, 1);
   await click("listenBtn");
   await until(`document.getElementById('audioState').dataset.state === 'disconnected'`);
@@ -404,6 +413,47 @@ await check("LISTEN starts by itself once the page was clicked, shows what arriv
   while ((mock.state.listenSockets.get(C1)?.size || 0) > 0 && Date.now() < end) await sleep(50);
   assert.equal(mock.state.listenSockets.get(C1)?.size || 0, 0, "upstream listen socket closed");
   assert.equal(await js("window.__micRequests"), 0);
+});
+
+await check("LISTEN follows stereo start metadata and exports only technical diagnostics", async () => {
+  mock.state.listenFormats.set(C1, { sampleRate: 16000, channels: 2 });
+  try {
+    await click("listenBtn");
+    await until(`document.getElementById('audioState').dataset.state === 'connected' && document.getElementById('audioFormatInfo').textContent.includes('16 kHz stereo')`, { what: "documented stereo start format is used" });
+    await until(`document.getElementById('audioFormatInfo').dataset.backend === 'worklet' && Number(document.getElementById('audioFormatInfo').dataset.playedFrames) > 0`, { what: "stereo PCM is mixed and rendered through the worklet" });
+    await js(`(() => {
+      const original = URL.createObjectURL;
+      window.__listenDiagnosticsExportOriginal = original;
+      window.__listenDiagnosticsAnchorOriginal = HTMLAnchorElement.prototype.click;
+      URL.createObjectURL = (blob) => {
+        window.__listenDiagnosticsExportBlob = blob;
+        return original.call(URL, blob);
+      };
+      // Inspect the report without adding test files to the user's Downloads.
+      HTMLAnchorElement.prototype.click = function () {
+        if (this.download) { window.__listenDiagnosticsDownloadName = this.download; return; }
+        return window.__listenDiagnosticsAnchorOriginal.call(this);
+      };
+    })()`);
+    try {
+      await click("listenDiagnosticsExport");
+      const report = await until(`window.__listenDiagnosticsExportBlob?.text()`, { what: "diagnostics export blob" });
+      assert.doesNotThrow(() => JSON.parse(report));
+      assert.match(await js(`window.__listenDiagnosticsDownloadName`), /\.json$/);
+      for (const secret of [FAKE_VAPI_KEY, FAKE_WEBHOOK_SECRET, TOKEN, "TOP SECRET PROMPT", "+15550001111"]) {
+        assert.ok(!report.includes(secret), "technical report excludes credentials and call content");
+      }
+      assert.ok(!/wss?:\/\/|\/transport|\/control\//.test(report), "technical report excludes monitor URLs");
+      assert.match(report, /"(?:event|type)"\s*:\s*"format"/);
+      assert.match(report, /"channels"\s*:\s*2/);
+    } finally {
+      await js(`URL.createObjectURL = window.__listenDiagnosticsExportOriginal; HTMLAnchorElement.prototype.click = window.__listenDiagnosticsAnchorOriginal; delete window.__listenDiagnosticsExportOriginal; delete window.__listenDiagnosticsAnchorOriginal; delete window.__listenDiagnosticsDownloadName; delete window.__listenDiagnosticsExportBlob;`);
+    }
+  } finally {
+    if (await text("listenBtn") === "STOP LISTENING") await click("listenBtn");
+    mock.state.listenFormats.delete(C1);
+    await until(`document.getElementById('audioState').dataset.state === 'disconnected'`);
+  }
 });
 
 await check("DICTATE: speak Russian, the caller hears English; the microphone is released afterwards", async () => {

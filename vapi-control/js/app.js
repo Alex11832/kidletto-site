@@ -17,6 +17,7 @@
 import { ApiError, createApi } from "./api.js";
 import { EventsClient } from "./events.js";
 import { ListenPlayer, describeFormat, FORMAT_PRESETS } from "./audio.js";
+import { ListenDiagnostics } from "./listen-diagnostics.js";
 import { applyHubMessage, createTranscriptStore, speakingRoles, transcriptView } from "./transcript.js";
 import { callElapsedMs, clockTime, directionLabel, formatDuration, shortId, statusLabel } from "./format.js";
 import { Recorder, dictationSupported } from "./dictation.js";
@@ -98,6 +99,7 @@ const state = {
   eventsState: "offline",
   hubSeen: new Set(),
   listen: null,
+  listenDiagnostics: null,
   audioState: "disconnected",
   audioDetail: "",
   audioFormat: null,
@@ -180,6 +182,8 @@ const el = {
   audioState: $("audioState"),
   audioFormat: $("audioFormat"),
   audioFormatInfo: $("audioFormatInfo"),
+  listenDiagnosticsSummary: $("listenDiagnosticsSummary"),
+  listenDiagnosticsExport: $("listenDiagnosticsExport"),
   sayText: $("sayText"),
   interruptBot: $("interruptBot"),
   sayBtn: $("sayBtn"),
@@ -352,24 +356,44 @@ async function refreshCaps(announce) {
   const id = state.selectedId;
   if (!id || (state.capsLoading === id && !announce)) return;
   state.capsLoading = id;
+  const request = state.capsRequest = (state.capsRequest || 0) + 1;
   try {
-    const data = await api.call(id, { select: announce });
-    if (state.selectedId !== id) return;
+    const data = await api.call(id, { select: announce, listenOnly: true });
+    if (state.selectedId !== id || state.capsRequest !== request) return;
+    const previousDtmf = state.capsStatus === "in-progress" && data.call.status === "in-progress" ? state.caps?.dtmf : null;
     state.caps = data.capabilities;
+    if (previousDtmf && !previousDtmf.pending) state.caps.dtmf = previousDtmf;
     state.capsStatus = data.call.status;
     maybeAutoListen();
     const index = state.calls.findIndex((c) => c.id === id);
     if (index >= 0) state.calls[index] = { ...state.calls[index], ...data.call };
     if (data.call.status === "ended") callEnded(id, data.call.endedReason);
+    else if (state.caps.dtmf?.pending) void refreshDtmfCaps(id, request);
   } catch (error) {
-    if (state.selectedId !== id) return;
+    if (state.selectedId !== id || state.capsRequest !== request) return;
     if (error.code === "call_not_found") callEnded(id, "not found");
     else if (BLOCKING_CODES.has(error.code)) state.fatal = error.message;
     else toast(`Could not load call details: ${error.message}`, "error");
   } finally {
-    if (state.capsLoading === id) state.capsLoading = null;
+    if (state.capsLoading === id && state.capsRequest === request) state.capsLoading = null;
   }
   render();
+}
+
+// The keypad's tool lookup can require several provider requests. Listening
+// starts first; this independent lookup updates only the keypad capability.
+async function refreshDtmfCaps(id, request) {
+  try {
+    const data = await api.call(id);
+    if (state.selectedId !== id || state.capsRequest !== request || !state.caps) return;
+    state.caps.dtmf = data.capabilities.dtmf;
+    renderControls();
+  } catch {
+    if (state.selectedId === id && state.capsRequest === request && state.caps) {
+      state.caps.dtmf = { directSupported: false, viaAssistantTool: false, checkError: "dtmf_check_failed", pending: false };
+      renderControls();
+    }
+  }
 }
 
 // The selected call ended (remote hang-up, END CALL, SAY & HANG UP, ...).
@@ -457,6 +481,9 @@ function sharedAudio() {
 // Browsers block sound until the page has been clicked once. The first click
 // anywhere (or the "Enable sound" button) unlocks it for the whole session.
 function unlockAudio() {
+  // A previously unlocked tab can lose its playback context after sleep or
+  // an audio-device change. Every user gesture may resume the actual player.
+  state.listen?.player.resume();
   if (state.audioUnlocked) return;
   try {
     const ctx = sharedAudio();
@@ -748,16 +775,19 @@ function toggleListen() {
   }
   const id = state.selectedId;
   if (!id || !state.caps?.listen) return;
+  const diagnostics = new ListenDiagnostics({ callId: id, send: api.listenDiagnostics, onUpdate: renderListenDiagnostics });
+  state.listenDiagnostics = diagnostics;
   const player = new ListenPlayer({
     url: api.listenUrl(id),
     formatKey: state.audioFormatKey,
     volume: state.volume,
     shouldReconnect: () => state.selectedId === id && state.calls.some((c) => c.id === id),
+    onDiagnostic: (event) => diagnostics.record(event),
     onState: (s, detail) => {
       if (state.listen?.player !== player) return;
       state.audioState = s;
       state.audioDetail = detail || "";
-      if ((s === "error" || s === "disconnected") && player.stopped) state.listen = null;
+      if ((s === "error" || s === "disconnected") && player.stopped) { state.listen = null; diagnostics.finish(); }
       renderAudio();
     },
     onFormat: (format) => {
@@ -766,7 +796,7 @@ function toggleListen() {
       renderAudio();
     },
   });
-  state.listen = { player, callId: id };
+  state.listen = { player, callId: id, diagnostics };
   state.audioFormat = null;
   player.start().catch((error) => {
     toast(`Audio could not start: ${error.message}`, "error");
@@ -779,6 +809,7 @@ function stopListening(reason) {
   const current = state.listen;
   state.listen = null;
   if (current) current.player.stop(reason);
+  current?.diagnostics.finish();
   state.audioState = "disconnected";
   state.audioDetail = "";
   renderAudio();
@@ -1126,12 +1157,24 @@ function audioDiagnostics() {
   const stats = state.listen?.player.stats();
   if (!stats) return "";
   const kb = (stats.bytesReceived / 1024).toFixed(0);
-  if (state.audioState === "connected" && stats.bytesReceived === 0) return "connected, no audio arriving yet";
+  if ((state.audioState === "connected" || state.audioState === "buffering") && (stats.connectionBytesReceived ?? stats.bytesReceived) === 0) return "connected, waiting for audio";
   const parts = [`${kb} KB received`];
   if (stats.format) parts.push(describeFormat(stats.format) + (stats.format.source === "auto" ? " (auto)" : ""));
   else if (stats.bytesReceived > 0) parts.push("detecting format…");
   if (stats.contextState !== "running") parts.push(`audio ${stats.contextState} — click the page`);
+  if (Number.isFinite(stats.queueMs)) parts.push(`buffer ${Math.round(stats.queueMs)}ms`);
+  if (stats.backend) parts.push(stats.backend);
+  el.audioFormatInfo.dataset.backend = stats.backend || "";
+  el.audioFormatInfo.dataset.bytesReceived = String(stats.bytesReceived || 0);
+  el.audioFormatInfo.dataset.playedFrames = String(stats.framesPlayed || 0);
+  el.audioFormatInfo.dataset.queueMs = String(stats.queueMs || 0);
   return parts.join(" · ");
+}
+
+function renderListenDiagnostics() {
+  const diagnostics = state.listenDiagnostics;
+  el.listenDiagnosticsSummary.textContent = diagnostics ? diagnostics.summary() : "Available after listening starts.";
+  el.listenDiagnosticsExport.disabled = !diagnostics?.events.length;
 }
 
 function tick() {
@@ -1324,6 +1367,7 @@ function renderAudio() {
   const labels = {
     connected: "● Connected",
     connecting: "Connecting…",
+    buffering: "Buffering…",
     reconnecting: "Reconnecting…",
     disconnected: "Disconnected",
     error: "Error",
@@ -1337,6 +1381,7 @@ function renderAudio() {
     el.audioState.textContent = call.listenAvailable ? "Unavailable for this call" : "Listening disabled in Vapi (no listen URL)";
   }
   el.audioFormatInfo.textContent = listening ? audioDiagnostics() : "";
+  renderListenDiagnostics();
 }
 
 function renderEventsPill() {
@@ -1492,6 +1537,16 @@ function renderQuickPhrases() {
 
 function bindUi() {
   el.listenBtn.addEventListener("click", toggleListen);
+  el.listenDiagnosticsExport.addEventListener("click", () => {
+    if (!state.listenDiagnostics) return;
+    const blob = new Blob([JSON.stringify(state.listenDiagnostics.report(), null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `listen-diagnostics-${state.listenDiagnostics.sessionId}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
   el.volume.value = String(state.volume);
   el.volume.addEventListener("input", () => {
     state.volume = Number(el.volume.value);

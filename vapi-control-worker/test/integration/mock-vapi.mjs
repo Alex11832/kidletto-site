@@ -12,9 +12,15 @@ export async function startMockVapi({ apiKey, jwks }) {
     tools: new Map(),
     controls: [],
     listRequests: [],
+    callGetRequests: [],
+    assistantGetRequests: [],
+    toolGetRequests: [],
     forwarded: [],
     listenSockets: new Map(),
     listenConnections: [],
+    // Optional documented `start` metadata; absent entries exercise the
+    // legacy hello-only stream and the player's format-detection fallback.
+    listenFormats: new Map(),
     nonGetAssistantRequests: 0,
     failList: null,
     // Calls Vapi's list endpoint does not show yet (it lags behind new calls).
@@ -97,6 +103,7 @@ export async function startMockVapi({ apiKey, jwks }) {
     }
     if ((m = /^\/call\/([^/]+)$/.exec(url.pathname)) && req.method === "GET") {
       if (!authed) return send(401, { message: "Invalid Key." });
+      state.callGetRequests.push(m[1]);
       const call = state.calls.get(m[1]);
       return call ? send(200, call) : send(404, { message: "Not Found" });
     }
@@ -106,11 +113,13 @@ export async function startMockVapi({ apiKey, jwks }) {
         return send(405, { message: "not allowed in tests" });
       }
       if (!authed) return send(401, { message: "Invalid Key." });
+      state.assistantGetRequests.push(m[1]);
       const a = state.assistants.get(m[1]);
       return a ? send(200, a) : send(404, { message: "Not Found" });
     }
     if ((m = /^\/tool\/([^/]+)$/.exec(url.pathname)) && req.method === "GET") {
       if (!authed) return send(401, { message: "Invalid Key." });
+      state.toolGetRequests.push(m[1]);
       const t = state.tools.get(m[1]);
       return t ? send(200, t) : send(404, { message: "Not Found" });
     }
@@ -131,17 +140,24 @@ export async function startMockVapi({ apiKey, jwks }) {
       state.listenConnections.push({ callId, authorization: req.headers.authorization || null });
       if (!state.listenSockets.has(callId)) state.listenSockets.set(callId, new Set());
       state.listenSockets.get(callId).add(ws);
-      ws.send(JSON.stringify({ type: "hello" }));
-      // 16 kHz mono PCM16 tone, paced by wall-clock time (timer granularity
+      const format = state.listenFormats.get(callId);
+      const sampleRate = format?.sampleRate || 16000;
+      const channels = format?.channels || 1;
+      ws.send(JSON.stringify(format ? { type: "start", encoding: "linear16", container: "raw", sampleRate, channels } : { type: "hello" }));
+      // PCM16 tones, paced by wall-clock time (timer granularity
       // on Windows is ~15.6 ms, so frames are sized to catch up exactly).
       let n = 0;
       const t0 = Date.now();
       const timer = setInterval(() => {
-        const due = Math.floor(((Date.now() - t0) / 1000) * 16000);
+        const due = Math.floor(((Date.now() - t0) / 1000) * sampleRate);
         const count = due - n;
         if (count <= 0) return;
-        const frame = new Int16Array(count);
-        for (let i = 0; i < frame.length; i++, n++) frame[i] = Math.round(8000 * Math.sin((2 * Math.PI * 440 * n) / 16000) * (0.6 + 0.4 * Math.sin((2 * Math.PI * 2 * n) / 16000)));
+        const frame = new Int16Array(count * channels);
+        for (let i = 0; i < count; i++, n++) {
+          for (let channel = 0; channel < channels; channel++) {
+            frame[i * channels + channel] = Math.round(8000 * Math.sin((2 * Math.PI * (440 + 220 * channel) * n) / sampleRate) * (0.6 + 0.4 * Math.sin((2 * Math.PI * 2 * n) / sampleRate)));
+          }
+        }
         if (ws.readyState === ws.OPEN) ws.send(Buffer.from(frame.buffer));
       }, 10);
       ws.on("close", () => {
@@ -201,6 +217,7 @@ export async function startMockVapi({ apiKey, jwks }) {
       state.listRequests.length = 0;
       state.forwarded.length = 0;
       state.listenConnections.length = 0;
+      state.listenFormats.clear();
       state.failList = null;
       state.aiRequests.length = 0;
       state.pushes.length = 0;
