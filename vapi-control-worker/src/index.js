@@ -14,6 +14,7 @@
 //   /vapi-control/api/calls/:id/dtmf    POST  DTMF via the assistant's dtmf tool (if present)
 //   /vapi-control/api/calls/:id/end     POST  end-call
 //   /vapi-control/api/calls/:id/listen  WS    live audio (proxied listenUrl)
+//   /vapi-control/api/calls/:id/listen-diagnostics POST technical listen health events
 //   /vapi-control/api/events            WS    live transcript/status events (CallHub)
 //   /vapi-control/api/transcribe        POST  operator dictation (audio) -> text
 //   /vapi-control/api/push/...          POST  Web Push alerts: subscribe / unsubscribe / test
@@ -52,6 +53,7 @@ import {
 import { createVapiClient } from "./vapi.js";
 import { log } from "./log.js";
 import { proxyPromotions } from "./promotions.js";
+import { ListenDiagnosticLimiter, openListenUpstream, validateListenDiagnostics } from "./listenDiagnostics.js";
 
 export { CallHub } from "./hub.js";
 
@@ -63,6 +65,7 @@ const AUDIO_TYPES = new Set(["audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg
 
 // Best-effort, per-isolate memory used only to avoid repeating log lines.
 const seenActiveCalls = new Set();
+const listenDiagnosticLimiter = new ListenDiagnosticLimiter();
 
 function requireText(value, max, field) {
   const text = typeof value === "string" ? value.trim() : "";
@@ -269,6 +272,21 @@ async function handleApi(request, env, identity, subpath) {
     throw new HttpError(405, "method_not_allowed", "Method not allowed.");
   }
 
+  // Recording a disconnect must work even after a call ended or while Vapi
+  // is unavailable. Access and Origin are still checked before accepting it.
+  const diagnosticMatch = /^\/calls\/([^/]+)\/listen-diagnostics$/.exec(subpath);
+  if (diagnosticMatch) {
+    const callId = assertCallId(diagnosticMatch[1]);
+    if (method !== "POST") throw new HttpError(405, "method_not_allowed", "Method not allowed.");
+    assertOrigin(request, env);
+    const diagnostic = validateListenDiagnostics(await readJsonBody(request));
+    if (!listenDiagnosticLimiter.take(identity.email, diagnostic.sessionId, diagnostic.events.length)) {
+      throw new HttpError(429, "listen_diagnostics_limited", "Listen diagnostics are temporarily rate limited.");
+    }
+    for (const event of diagnostic.events) log("listen_client_diagnostic", { callId, sessionId: diagnostic.sessionId, ...event });
+    return json({ ok: true, accepted: diagnostic.events.length });
+  }
+
   const client = createVapiClient(env);
 
   if (subpath === "/calls" && method === "GET") {
@@ -294,10 +312,11 @@ async function handleApi(request, env, identity, subpath) {
   if (!action && method === "GET") {
     const call = await loadCall(client, env, callId);
     const url = new URL(request.url);
+    const listenOnly = url.searchParams.get("capabilities") === "listen";
     const controllable = call.status === CONTROLLABLE_STATUS && Boolean(call.monitor?.controlUrl);
     let dtmfTool = false;
     let dtmfError = null;
-    if (controllable) {
+    if (controllable && !listenOnly) {
       try {
         dtmfTool = await assistantHasDtmfTool(call, client);
       } catch (error) {
@@ -312,7 +331,7 @@ async function handleApi(request, env, identity, subpath) {
       capabilities: {
         control: controllable,
         listen: isActive(call) && Boolean(call.monitor?.listenUrl),
-        dtmf: { directSupported: false, viaAssistantTool: dtmfTool, checkError: dtmfError },
+        dtmf: { directSupported: false, viaAssistantTool: dtmfTool, checkError: dtmfError, pending: controllable && listenOnly },
       },
     });
   }
@@ -320,20 +339,28 @@ async function handleApi(request, env, identity, subpath) {
   if (action === "listen" && method === "GET") {
     if (!isWebSocketUpgrade(request)) throw new HttpError(426, "upgrade_required", "Expected a WebSocket upgrade.");
     assertOrigin(request, env);
-    const call = await loadCall(client, env, callId, { require: "active" });
+    const started = Date.now();
+    let call;
+    try {
+      call = await loadCall(client, env, callId, { require: "active" });
+    } catch (error) {
+      log("listen_connect_failed", { callId, stage: "load_call", ms: Date.now() - started, code: error?.code || "unknown" });
+      throw error;
+    }
+    const callMs = Date.now() - started;
     const { url, headers } = client.listenRequest(call);
     let upstream;
     try {
-      upstream = await fetch(url, { headers });
+      upstream = await openListenUpstream(url, headers);
     } catch (error) {
-      log("listen_connect_failed", { callId, reason: error?.name || "network" });
+      log("listen_connect_failed", { callId, stage: "upstream_upgrade", callMs, upstreamMs: Date.now() - started - callMs, reason: error?.name === "AbortError" ? "timeout" : "network" });
       throw new HttpError(502, "listen_failed", "Could not connect to the Vapi listen stream.");
     }
     if (upstream.status !== 101 || !upstream.webSocket) {
-      log("listen_connect_failed", { callId, upstreamStatus: upstream.status });
+      log("listen_connect_failed", { callId, stage: "upstream_upgrade", callMs, upstreamMs: Date.now() - started - callMs, upstreamStatus: upstream.status });
       throw new HttpError(502, "listen_failed", `Vapi refused the listen stream (HTTP ${upstream.status}).`);
     }
-    log("listen_connection_established", { callId, by: identity.email });
+    log("listen_connection_established", { callId, callMs, upstreamMs: Date.now() - started - callMs, ms: Date.now() - started, by: identity.email });
     // Returning the upstream WebSocket lets the runtime splice both sockets
     // together natively: no per-frame JavaScript, minimal latency and CPU.
     return upstream;

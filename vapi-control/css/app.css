@@ -289,6 +289,10 @@ input[type="range"] { flex: 1; accent-color: var(--accent); }
 .dialog h2 { margin: 0 0 8px; font-size: 18px; }
 .dialog-meta { color: var(--muted); font-size: 13px; word-break: break-all; }
 
+.listen-diagnostics { margin-top: 8px; font-size: 12px; color: var(--muted); }
+.listen-diagnostics summary { cursor: pointer; }
+.listen-diagnostics .note { overflow-wrap: anywhere; }
+
 /* ---------- phone ---------- */
 /* One column. The controls panel dissolves (display: contents) so its groups
    can be reordered around the transcript: dictation and quick phrases first,
