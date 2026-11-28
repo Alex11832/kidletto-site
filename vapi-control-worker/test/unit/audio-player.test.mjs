@@ -103,7 +103,9 @@ test("linear resampling stays continuous across packet and render boundaries", (
   while (queue.playing || queue.length >= queue.target) {
     const block = new Float32Array(128);
     const written = queue.render(block);
-    for (let i = 0; i < written; i++, sample++) assert.ok(Math.abs(block[i] - sample / 30000) < 1e-7, `resampled frame ${sample}`);
+    for (let i = 0; i < written; i++, sample++) {
+      if (queue.playing || i < written - 240) assert.ok(Math.abs(block[i] - sample / 30000) < 1e-7, `resampled frame ${sample}`);
+    }
   }
   assert.ok(sample >= 11996 && sample <= 11998);
 });
@@ -278,7 +280,28 @@ test("manual format change does not erase live socket activity timestamps", asyn
   assert.equal(f.player.ws, ws);
   assert.equal(f.player.format.source, "manual");
   f.player.onText('{"type":"start","sampleRate":16000,"channels":2}');
-  assert.equal(f.player.format.sampleRate, 8000, "explicit override stays in control");
+  assert.equal(f.player.format.sampleRate, 16000, "authoritative stream format overrides stale manual settings");
+  assert.equal(f.player.format.channels, 2);
+});
+
+test("bursty delivery increases the buffer only after starvation and caps at 750ms", () => {
+  const queue = new StreamingPcmQueue(8000, 8000);
+  assert.equal(queue.target, 2000);
+  for (let i = 0; i < 10; i++) {
+    queue.push(new Float32Array(queue.target + 1).fill(0.5));
+    const output = new Float32Array(8000);
+    const written = queue.render(output);
+    assert.ok(written > 0);
+    assert.equal(output[written - 1], 0, "audible tail fades to silence");
+  }
+  assert.equal(queue.target, 6000);
+  assert.equal(queue.underruns, 10);
+  assert.equal(queue.stats().droppedMs, 0);
+});
+
+test("simultaneous stereo speech is mixed without clipping", async () => {
+  const { decodeToMono } = await import("../../../vapi-control/js/audio.js");
+  assert.equal(decodeToMono(pcm([24576, 24576]), { encoding: "pcm_s16le", channels: 2 })[0], 0.75);
 });
 
 test("pending AudioContext resume neither blocks connection nor resurrects a stopped player", async (t) => {

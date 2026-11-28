@@ -144,7 +144,7 @@ test("format hints in JSON frames are honoured", () => {
 test("decodeToMono mixes stereo and decodes little-endian", () => {
   const bytes = new Uint8Array(new Int16Array([16384, 0, -16384, 0]).buffer);
   const mono = decodeToMono(bytes, { encoding: "pcm_s16le", channels: 2, sampleRate: 16000 });
-  assert.deepEqual([...mono], [0.5, -0.5]);
+  assert.deepEqual([...mono], [0.25, -0.25]);
   const mu = decodeToMono(new Uint8Array([0xff, 0x7f]), { encoding: "mulaw", channels: 1, sampleRate: 8000 });
   assert.ok(Math.abs(mu[0]) < 0.001 && Math.abs(mu[1]) < 0.001);
 });

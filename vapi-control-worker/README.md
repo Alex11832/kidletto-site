@@ -407,6 +407,13 @@ npm run test:ui       # headless Chrome/Edge, настоящий AudioWorklet, �
 
 ## 13. Troubleshooting
 
+Player follow-up (2026-11-28): explicit stream start metadata takes precedence
+over a stale saved manual format. Stereo channels are averaged to leave mixing
+headroom. The queue starts with 250ms and, only after observed starvation, grows
+in 125ms steps up to 750ms; a short fade avoids a hard transition to/from silence.
+The existing two-second memory bound and technical-only diagnostics remain.
+This release changes browser playback only, not Vapi call audio or voice settings.
+
 Диагностика прослушивания: в AUDIO откройте **Connection diagnostics**. Отчёт
 сохраняет первое закрытие и время первого аудио даже после новых реконнектов;
 кнопка **Download report** выгружает JSON текущего сеанса страницы. Браузер

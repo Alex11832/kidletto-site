@@ -6,11 +6,12 @@ export class StreamingPcmQueue {
     this.outputRate = outputRate;
     this.step = sourceRate / outputRate;
     this.buffer = new Float32Array(Math.ceil(sourceRate * maxSeconds));
-    this.target = Math.max(2, Math.ceil(sourceRate * targetSeconds));
+    this.initialTarget = Math.max(2, Math.ceil(sourceRate * targetSeconds));
     this.reset();
   }
 
   reset() {
+    this.target = this.initialTarget;
     this.head = 0;
     this.length = 0;
     this.phase = 0;
@@ -18,6 +19,7 @@ export class StreamingPcmQueue {
     this.underruns = 0;
     this.droppedSamples = 0;
     this.outputFrames = 0;
+    this.resumeFade = 0;
   }
 
   push(samples) {
@@ -42,6 +44,7 @@ export class StreamingPcmQueue {
     if (!this.playing) {
       if (this.length < this.target) return 0;
       this.playing = true;
+      if (this.underruns) this.resumeFade = Math.max(1, Math.round(this.outputRate * 0.005));
     }
     let written = 0;
     for (; written < output.length; written++) {
@@ -50,11 +53,22 @@ export class StreamingPcmQueue {
       if (this.length < Math.max(2, Math.floor(this.phase + this.step))) {
         this.playing = false;
         this.underruns++;
+        // A fixed 250ms buffer repeatedly starves under bursty delivery.
+        // Grow only after observed starvation, with a bounded 750ms ceiling.
+        this.target = Math.min(this.buffer.length, Math.ceil(this.sourceRate * 0.75), this.target + Math.ceil(this.sourceRate * 0.125));
+        // Avoid a discontinuity from the last audible sample straight to zero.
+        const fade = Math.min(written, Math.max(1, Math.round(this.outputRate * 0.005)));
+        for (let i = 0; i < fade; i++) output[written - fade + i] *= (fade - i - 1) / fade;
         break;
       }
       const a = this.buffer[this.head];
       const b = this.buffer[(this.head + 1) % this.buffer.length];
       output[written] = a + (b - a) * this.phase;
+      if (this.resumeFade) {
+        const fadeLength = Math.max(1, Math.round(this.outputRate * 0.005));
+        output[written] *= 1 - this.resumeFade / fadeLength;
+        this.resumeFade--;
+      }
       this.phase += this.step;
       const consumed = Math.floor(this.phase);
       this.head = (this.head + consumed) % this.buffer.length;

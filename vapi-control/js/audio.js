@@ -144,7 +144,7 @@ export function decodeToMono(bytes, format) {
     for (let f = 0; f < frames; f++) {
       let sum = 0;
       for (let c = 0; c < format.channels; c++) sum += MULAW_TABLE[bytes[f * format.channels + c]];
-      out[f] = Math.max(-1, Math.min(1, sum));
+      out[f] = sum / format.channels;
     }
     return out;
   }
@@ -155,7 +155,7 @@ export function decodeToMono(bytes, format) {
   for (let f = 0; f < frames; f++) {
     let sum = 0;
     for (let c = 0; c < format.channels; c++) sum += view.getInt16(f * frameBytes + c * 2, true) / 32768;
-    out[f] = Math.max(-1, Math.min(1, sum));
+    out[f] = sum / format.channels;
   }
   return out;
 }
@@ -482,12 +482,13 @@ export class ListenPlayer {
   onText(text) {
     let obj;
     try { obj = JSON.parse(text); } catch { return; }
-    if (this.formatKey !== "auto") return;
     // Other call events can embed transcriber/voice sample rates. They are
     // not the listen format and must never change playback configuration.
     if (obj.type !== "start" && !obj.audioFormat) return;
     const hint = extractFormatHint(obj);
-    if (hint) this.setFormat({ ...hint, channels: hint.channels || this.format?.channels || 1, source: "stream" });
+    // A saved manual override is only a fallback for older headerless streams.
+    // An explicit start format describes the bytes actually arriving now.
+    if (hint && (this.formatKey === "auto" || hint.channels)) this.setFormat({ ...hint, channels: hint.channels || this.format?.channels || 1, source: "stream" });
   }
 
   onBinary(bytes) {
